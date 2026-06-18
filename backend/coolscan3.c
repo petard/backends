@@ -107,6 +107,14 @@ cs3_status_t;
 
 typedef enum
 {
+	CS3_INFRARED_OFF = 0,	/* no infrared channel */
+	CS3_INFRARED_IN,	/* reading RGBI, buffering the infrared plane */
+	CS3_INFRARED_OUT	/* delivering the buffered infrared plane */
+}
+cs3_infrared_t;
+
+typedef enum
+{
 	CS3_OPTION_NUM = 0,
 
 	CS3_OPTION_PREVIEW,
@@ -215,7 +223,14 @@ typedef struct
 	/* settings */
 	SANE_Bool preview, negative, infrared, autoload, autofocus, ae, aewb;
 	int samples_per_scan, depth, real_depth, bytes_per_pixel, shift_bits,
-		n_colors;
+		n_colors, n_colors_out;
+	/* Infrared is delivered as two standard frames: an RGB frame followed by a
+	   grey infrared frame.  n_colors is the number of channels read from the
+	   scanner (3, or 4 with infrared); n_colors_out is the RGB output frame's
+	   channel count (3). */
+	cs3_infrared_t infrared_stage, infrared_next;
+	SANE_Byte *infrared_buf;
+	size_t n_infrared_buf, infrared_index;
 	cs3_pixel_t n_lut;
 	cs3_pixel_t *lut_r, *lut_g, *lut_b, *lut_neutral;
 	unsigned long resx, resy, res, res_independent, res_preview;
@@ -335,6 +350,7 @@ sane_exit(void)
 		cs3_xfree((void *)device_list[i]->name);
 		cs3_xfree((void *)device_list[i]->vendor);
 		cs3_xfree((void *)device_list[i]->model);
+		cs3_xfree((void *)device_list[i]->type);
 		cs3_xfree(device_list[i]);
 	}
 	cs3_xfree(device_list);
@@ -464,9 +480,8 @@ sane_open(SANE_String_Const name, SANE_Handle * h)
 			o.type = SANE_TYPE_BOOL;
 			o.size = WSIZE;
 			o.cap = SANE_CAP_SOFT_SELECT | SANE_CAP_SOFT_DETECT;
-#ifndef SANE_FRAME_RGBI
-                        o.cap |= SANE_CAP_INACTIVE;
-#endif
+			/* infrared is delivered as a separate grey frame after the
+			   RGB frame, so it needs no SANE_FRAME_RGBI support */
 			break;
 
 		case CS3_OPTION_SAMPLES_PER_SCAN:
@@ -1011,6 +1026,13 @@ sane_open(SANE_String_Const name, SANE_Handle * h)
 	s->negative = SANE_FALSE;
 	s->autoload = SANE_FALSE;
 	s->infrared = SANE_FALSE;
+	s->infrared_stage = CS3_INFRARED_OFF;
+	s->infrared_next = CS3_INFRARED_OFF;
+	s->infrared_buf = NULL;
+	s->n_infrared_buf = 0;
+	s->infrared_index = 0;
+	s->n_colors = 3;
+	s->n_colors_out = 3;
 	s->ae = SANE_FALSE;
 	s->aewb = SANE_FALSE;
 	s->samples_per_scan = 1;
@@ -1432,19 +1454,17 @@ sane_get_parameters(SANE_Handle h, SANE_Parameters * p)
 			return status;
 	}
 
-	p->bytes_per_line =
-		s->n_colors * s->logical_width * s->bytes_per_pixel;
-
-#ifdef SANE_FRAME_RGBI
-	if (s->infrared) {
-		p->format = SANE_FRAME_RGBI;
-
+	/* An infrared scan is delivered as two standard frames: an RGB frame
+	   (stage IN) followed by a grey infrared frame (stage OUT).  Both are
+	   complete frames as far as the frontend is concerned. */
+	if (s->infrared_stage == CS3_INFRARED_OUT) {
+		p->format = SANE_FRAME_GRAY;
+		p->bytes_per_line = s->logical_width * s->bytes_per_pixel;
 	} else {
-#endif
 		p->format = SANE_FRAME_RGB;	/* XXXXXXXX CCCCCCCCCC */
-#ifdef SANE_FRAME_RGBI
+		p->bytes_per_line =
+			s->n_colors_out * s->logical_width * s->bytes_per_pixel;
 	}
-#endif
 
 	p->last_frame = SANE_TRUE;
 	p->lines = s->logical_height;
@@ -1479,10 +1499,26 @@ sane_start(SANE_Handle h)
 	if (status != SANE_STATUS_GOOD)
 		return status;
 
+	/* Safety valve: scanning at an effective resolution below 1000 dpi
+	   CRASHES the scanner (it hangs mid-transfer and needs a power cycle).
+	   Preview mode uses its own low-resolution path and is exempt; abort
+	   any other scan with a clear message pointing the user at --preview. */
+	if (!s->preview && ((s->real_resx < 1000) || (s->real_resy < 1000))) {
+		fprintf(stderr,
+			"Resolution lower than 1000, use --preview and --preview-resolution instead\n");
+		return SANE_STATUS_INVAL;
+	}
+
 	s->i_line_buf = 0;
+	s->infrared_index = 0;
 	s->xfer_position = 0;
 
 	s->scanning = SANE_TRUE;
+
+	/* The infrared frame (OUT stage) is served from the buffer captured
+	   during the preceding RGB (IN) scan -- no new hardware scan. */
+	if (s->infrared_stage == CS3_INFRARED_OUT)
+		return SANE_STATUS_GOOD;
 
 	/* load if appropriate */
 	if (s->autoload) {
@@ -1537,6 +1573,31 @@ sane_read(SANE_Handle h, SANE_Byte * buf, SANE_Int maxlen, SANE_Int * len)
 		return SANE_STATUS_CANCELLED;
 	}
 
+	/* infrared output stage: serve the buffered infrared plane as a
+	   separate grey frame */
+	if (s->infrared_stage == CS3_INFRARED_OUT) {
+		xfer_len_out = maxlen;
+		if (s->xfer_position + xfer_len_out > s->n_infrared_buf)
+			xfer_len_out = s->n_infrared_buf - s->xfer_position;
+
+		if (xfer_len_out <= 0) {	/* infrared frame complete */
+			*len = 0;
+			/* the physical frame is fully delivered (RGB + IR);
+			   advance to the next frame if batch scanning */
+			if (s->n_frames > 1 && --s->frame_count)
+				s->i_frame++;
+			/* a subsequent frame starts a fresh RGB+IR pair */
+			s->infrared_next = CS3_INFRARED_IN;
+			s->scanning = SANE_FALSE;
+			return SANE_STATUS_EOF;
+		}
+
+		memcpy(buf, &(s->infrared_buf[s->xfer_position]), xfer_len_out);
+		s->xfer_position += xfer_len_out;
+		*len = xfer_len_out;
+		return SANE_STATUS_GOOD;
+	}
+
 	/* transfer from buffer */
 	if (s->i_line_buf > 0) {
 		xfer_len_out = s->n_line_buf - s->i_line_buf;
@@ -1553,8 +1614,11 @@ sane_read(SANE_Handle h, SANE_Byte * buf, SANE_Int maxlen, SANE_Int * len)
 		return SANE_STATUS_GOOD;
 	}
 
-	xfer_len_line = s->n_colors * s->logical_width * s->bytes_per_pixel;
-	xfer_len_in = xfer_len_line + (s->n_colors * s->odd_padding);
+	/* output is the RGB frame (n_colors_out channels); input from the
+	   scanner has n_colors channels (4 when reading infrared) */
+	xfer_len_line = s->n_colors_out * s->logical_width * s->bytes_per_pixel;
+	xfer_len_in = s->n_colors * s->logical_width * s->bytes_per_pixel
+		+ (s->n_colors * s->odd_padding);
 
 	if ((xfer_len_in & 0x3f)) {
 		int d = ((xfer_len_in / 512) * 512) + 512;
@@ -1583,8 +1647,13 @@ sane_read(SANE_Handle h, SANE_Byte * buf, SANE_Int maxlen, SANE_Int * len)
 	if (xfer_len_line == 0) {	/* no more data */
 		*len = 0;
 
-		/* increment frame number if appropriate */
-		if (s->n_frames > 1 && --s->frame_count) {
+		if (s->infrared_stage == CS3_INFRARED_IN) {
+			/* the RGB frame is complete; the infrared frame for the
+			   same physical frame is delivered next.  Do not advance
+			   the physical frame yet. */
+			s->infrared_next = CS3_INFRARED_OUT;
+		} else if (s->n_frames > 1 && --s->frame_count) {
+			/* increment frame number if appropriate */
 			s->i_frame++;
 		}
 
@@ -1625,8 +1694,12 @@ sane_read(SANE_Handle h, SANE_Byte * buf, SANE_Int maxlen, SANE_Int * len)
 
 	for (index = 0; index < s->logical_width; index++) {
 		for (color = 0; color < s->n_colors; color++) {
+			/* the infrared plane (4th channel) is split off into
+			   its own buffer; RGB goes into the output line */
+			int to_infrared = (s->infrared_stage == CS3_INFRARED_IN
+					   && color == 3);
 			int where = s->bytes_per_pixel
-				* (s->n_colors * index + color);
+				* (s->n_colors_out * index + color);
 
 			m_avg_sum = 0.0;
 
@@ -1634,7 +1707,10 @@ sane_read(SANE_Handle h, SANE_Byte * buf, SANE_Int maxlen, SANE_Int * len)
 			case 1:
 			{
 				/* target address */
-				s8 = (uint8_t *) & (s->line_buf[where]);
+				if (to_infrared)
+					s8 = (uint8_t *) & (s->infrared_buf[s->infrared_index++]);
+				else
+					s8 = (uint8_t *) & (s->line_buf[where]);
 
 				if (s->samples_per_scan > 1) {
 					/* calculate average of multi samples */
@@ -1661,7 +1737,10 @@ sane_read(SANE_Handle h, SANE_Byte * buf, SANE_Int maxlen, SANE_Int * len)
 			case 2:
 			{
 				/* target address */
-				s16 = (uint16_t *) & (s->line_buf[where]);
+				if (to_infrared)
+					s16 = (uint16_t *) & (s->infrared_buf[2 * (s->infrared_index++)]);
+				else
+					s16 = (uint16_t *) & (s->line_buf[where]);
 
 				if (s->samples_per_scan > 1) {
 					/* calculate average of multi samples */
@@ -1718,7 +1797,8 @@ sane_cancel(SANE_Handle h)
 
 	DBG(10, "%s, scanning = %d.\n", __func__, s->scanning);
 
-	if (s->scanning) {
+	/* no hardware scan is running during the infrared output stage */
+	if (s->scanning && (s->infrared_stage != CS3_INFRARED_OUT)) {
 		cs3_init_buffer(s);
 		cs3_parse_cmd(s, "c0 00 00 00 00 00");
 		cs3_issue_cmd(s);
@@ -1969,7 +2049,63 @@ cs3_open(const char *device, cs3_interface_t interface, cs3_t ** sp)
 			device_list[n_device_list]->model = line;
 		}
 
-		device_list[n_device_list]->type = "film scanner";
+		{
+			/* Report the mounted adapter and film status via the
+			   device "type" string (shown by `scanimage -L`).  Read
+			   vendor page 0xc1: byte 74 = adapter frame capacity,
+			   byte 75 = frames currently loaded.  The firmware's raw
+			   3-bit adapter ID is not exposed over SCSI, so the
+			   adapter is named from its capacity plus the scanner
+			   model (a 6-frame strip is the SA-20 on the LS-30 and
+			   the SA-21 on later models).  NOTE: for the slide mount
+			   (capacity 1) byte 75 is always 1 and does NOT reflect
+			   slide presence, so no load state is reported there. */
+			char tbuf[80];
+			int cap = 0, loaded = 0;
+
+			if ((cs3_page_inquiry(s, 0xc1) == SANE_STATUS_GOOD)
+			    && (s->n_recv > 75)) {
+				cap = s->recv_buf[74];
+				loaded = s->recv_buf[75];
+			}
+			if (cap == 1)
+				snprintf(tbuf, sizeof(tbuf),
+					 "film scanner, MA-21 slide adapter");
+			else if (cap > 1) {
+				char nm[48];
+				switch (cap) {
+				case 6:
+					snprintf(nm, sizeof(nm),
+						 "%s strip adapter",
+						 (s->type == CS3_TYPE_LS30) ?
+						 "SA-20" : "SA-21");
+					break;
+				case 40:
+					snprintf(nm, sizeof(nm),
+						 "SA-30 roll adapter");
+					break;
+				case 50:
+					snprintf(nm, sizeof(nm),
+						 "SF-210 slide feeder");
+					break;
+				default:
+					snprintf(nm, sizeof(nm),
+						 "%d-frame adapter", cap);
+					break;
+				}
+				snprintf(tbuf, sizeof(tbuf), "film scanner, %s, %s",
+					 nm, loaded ? "film loaded" : "no film");
+			} else
+				snprintf(tbuf, sizeof(tbuf), "film scanner");
+
+			line = (char *) cs3_xmalloc(strlen(tbuf) + 1);
+			if (!line)
+				alloc_failed = 1;
+			else {
+				strcpy(line, tbuf);
+				device_list[n_device_list]->type = line;
+			}
+		}
 
 		if (alloc_failed) {
 			cs3_xfree((void *)device_list[n_device_list]->name);
@@ -1994,6 +2130,7 @@ cs3_close(cs3_t * s)
 	cs3_xfree(s->lut_b);
 	cs3_xfree(s->lut_neutral);
 	cs3_xfree(s->line_buf);
+	cs3_xfree(s->infrared_buf);
 
 	switch (s->interface) {
 	case CS3_INTERFACE_UNKNOWN:
@@ -2880,16 +3017,40 @@ cs3_convert_options(cs3_t * s)
 		if (s->real_exposure[cs3_colors[i_color]] < 1)
 			s->real_exposure[cs3_colors[i_color]] = 1;
 
-	s->n_colors = 3;	/* XXXXXXXXXXXXXX CCCCCCCCCCCCCC */
-	if (s->infrared)
-		s->n_colors = 4;
-
-	s->xfer_bytes_total =
-		s->bytes_per_pixel * s->n_colors * s->logical_width *
-		s->logical_height;
-
 	if (s->preview)
 		s->infrared = SANE_FALSE;
+
+	/* The RGB output frame always has 3 channels.  xfer_bytes_total
+	   accounts for that RGB frame; the infrared plane is buffered
+	   separately (n_infrared_buf). */
+	s->n_colors_out = 3;	/* XXXXXXXXXXXXXX CCCCCCCCCCCCCC */
+	s->n_colors = 3;
+
+	s->xfer_bytes_total =
+		s->bytes_per_pixel * s->n_colors_out * s->logical_width *
+		s->logical_height;
+
+	if (!s->infrared) {
+		s->infrared_stage = s->infrared_next = CS3_INFRARED_OFF;
+	} else {
+		SANE_Byte *infrared_buf_new;
+
+		/* schedule the infrared (IN) stage when starting fresh */
+		if (s->infrared_stage == CS3_INFRARED_OFF)
+			s->infrared_next = CS3_INFRARED_IN;
+		s->infrared_stage = s->infrared_next;
+
+		/* read the 4th (infrared) channel from the scanner */
+		s->n_colors = 4;
+
+		s->n_infrared_buf = s->bytes_per_pixel * s->logical_width *
+			s->logical_height;
+		infrared_buf_new = (SANE_Byte *) cs3_xrealloc(s->infrared_buf,
+							      s->n_infrared_buf);
+		if (!infrared_buf_new)
+			return SANE_STATUS_NO_MEM;
+		s->infrared_buf = infrared_buf_new;
+	}
 
 	return SANE_STATUS_GOOD;
 }
